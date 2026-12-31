@@ -130,6 +130,7 @@ static struct {
     bool running;
     bool suspended;
     bool out_device_applied;
+    unsigned int active_inputs;
     int rx_device;
     struct pcm *rx_pcm;
     struct pcm *tx_pcm;
@@ -233,6 +234,33 @@ static enum us_out_class us_active_output_class(struct audio_device *adev)
     if (external)
         return US_OUT_EXTERNAL;
     return US_OUT_NONE;
+}
+
+/*
+ * Shared mixer controls keep the last applied value when one path releases
+ * its reference. Give active capture devices priority over ultrasound.
+ * Stage their existing paths without taking another route reference.
+ */
+static unsigned int us_active_inputs_l(struct audio_device *adev, bool stage_routes)
+{
+    unsigned int count = 0;
+    int i;
+
+    for (i = SND_DEVICE_IN_BEGIN; i < SND_DEVICE_IN_END; i++) {
+        char device_name[DEVICE_NAME_MAX_SIZE] = {0};
+
+        if (adev->snd_dev_ref_cnt[i] <= 0)
+            continue;
+        count++;
+        if (!stage_routes ||
+            platform_get_snd_device_name_extn(adev->platform, i, device_name) < 0 ||
+            audio_route_supports_path(adev->audio_route, device_name) < 0)
+            continue;
+        if (audio_route_apply_path(adev->audio_route, device_name) < 0)
+            ALOGW("%s: could not restore active input %s", __func__, device_name);
+    }
+
+    return count;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -354,9 +382,20 @@ static void us_apply_out_device(struct audio_device *adev, bool apply)
 static void us_update_routing_l(struct audio_device *adev)
 {
     enum us_out_class cls;
+    unsigned int active_inputs;
 
     if (!us.running)
         return;
+
+    active_inputs = us_active_inputs_l(adev, false);
+    if (active_inputs < us.active_inputs) {
+        /* Reassert TX after a capture releases; surviving captures win. */
+        if (audio_route_apply_path(adev->audio_route, US_PATH_IN_DEVICE) < 0)
+            ALOGW("%s: could not restore ultrasound input", __func__);
+        us_active_inputs_l(adev, true);
+        audio_route_update_mixer(adev->audio_route);
+    }
+    us.active_inputs = active_inputs;
 
     cls = us_active_output_class(adev);
     ALOGV("%s: active output class %d", __func__, cls);
@@ -425,6 +464,9 @@ static void us_stop_l(struct audio_device *adev)
     us_apply_out_device(adev, false);
 
     us_reset(adev, US_PATH_SUSPEND);
+    if (us_active_inputs_l(adev, true))
+        audio_route_update_mixer(adev->audio_route);
+    us.active_inputs = 0;
     us.suspended = false;
     us.running = false;
     us.rx_device = -1;
@@ -461,6 +503,9 @@ static int us_start_l(struct audio_device *adev)
     /* TX: microphone */
     us_apply(adev, US_PATH_IN_DEVICE);
     us_apply(adev, US_PATH_USECASE_IN);
+    us.active_inputs = us_active_inputs_l(adev, true);
+    if (us.active_inputs)
+        audio_route_update_mixer(adev->audio_route);
     us.tx_pcm = pcm_open(adev->snd_card, tx_id, PCM_IN, &us_pcm_config);
     if (!us.tx_pcm || !pcm_is_ready(us.tx_pcm)) {
         ALOGE("%s: TX pcm_open(%d,%d) failed: %s", __func__, adev->snd_card,
@@ -760,6 +805,7 @@ int audio_extn_ultrasound_init(struct audio_device *adev)
     us.running = false;
     us.suspended = false;
     us.out_device_applied = false;
+    us.active_inputs = 0;
     us.rx_device = -1;
 
     /* Make sure a stale suspend from a previous HAL instance is cleared. */
