@@ -3042,6 +3042,7 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
             disable_snd_device(adev, voip_in_usecase->in_snd_device);
             enable_snd_device(adev, voip_in_usecase->in_snd_device);
             enable_audio_route(adev, voip_in_usecase);
+            audio_extn_ultrasound_update_routing(adev);
         }
     }
 
